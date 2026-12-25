@@ -186,14 +186,14 @@ class PoincareDisk:
     def cartesian_to_polar(X, K = -1):
         R = 1/math.sqrt(-K)
         N = X.shape[0]
-        X = []
+        polar = []
         for i in range(N):
             x = X[i, 0]
             y = X[i, 1]
             r = 2*R*np.arctanh(math.sqrt(x**2 + y**2)/R)
-            theta = np.arccos(x/(R*np.tanh(r/(2*R))))
-            X.append([r, theta])
-        return X
+            theta = np.arctan2(y, x)
+            polar.append([r, theta])
+        return np.asarray(polar)
     
     def norm(x, K = -1):
         assert K < 0, "K must be negative"
@@ -366,44 +366,33 @@ def plot_3d(X, vals = None, s = None):
 # Paraboloid sampling
 ##############################################################################
 
-def rejection_sample_for_saddle(n,a,b):
-    x = np.random.random(n)*2 - 1 # random values in -1, 1
-    y = np.random.random(n)*2 - 1
-    fx = np.sqrt(4*a**2*x**2 + 4*b**2*y**2 + 1)
-    yvec = np.random.random(n) * (1/np.max(fx))
-    return x[yvec < fx], y[yvec < fx]
+def rejection_sample_for_saddle(n, a, b):
+    """Sample exactly n points with respect to the induced surface area."""
+    accepted = []
+    remaining = n
+    upper = np.sqrt(1 + 4*a*a + 4*b*b)
+    while remaining:
+        xy = np.random.uniform(-1, 1, (2 * remaining, 2))
+        jac = np.sqrt(1 + 4*(a*xy[:, 0])**2 + 4*(b*xy[:, 1])**2)
+        take = xy[np.random.random(len(jac)) * upper < jac][:remaining]
+        accepted.append(take)
+        remaining -= len(take)
+    return np.concatenate(accepted).T
 
-def paraboloid(n=5000,a=1,b=-1, seed=None, use_guide_points = False):
-    """Sample roughly n points on a saddle, using rejection sampling for even density coverage
-    Defined by $ax^2 + by^2$. 
 
-    Parameters
-    ----------
-    n : int, optional
-        number of points, by default 2000
-    a : int, optional
-        ellipsoid param1, by default 1
-    b : int, optional
-        ellipsoid param2, by default -1
-    seed : int, optional
-        For repeatability, seed the randomness, by default None
+def saddle_area(a, b):
+    from scipy.integrate import dblquad
+    return dblquad(lambda y, x: np.sqrt(1 + 4*(a*x)**2 + 4*(b*y)**2),
+                   -1, 1, -1, 1)[0]
 
-    Returns
-    -------
-    The sampled points, and the curvatures of each point
-    """
+
+def paraboloid(n=5000, a=1, b=-1, seed=None, use_guide_points=False):
+    """Area-uniform sample from z=ax²+by² over [-1,1]², and scalar curvature."""
+    if seed is not None:
+        np.random.seed(seed)
+    x, y = rejection_sample_for_saddle(n - int(use_guide_points), a, b)
     if use_guide_points:
-        n = n - 1
-    np.random.seed(seed)
-    x, y = rejection_sample_for_saddle(n,a,b)
-    if use_guide_points:
-        x = np.concatenate([[0],x])
-        y = np.concatenate([[0],y])
-    data = np.zeros((len(x), 3))
-    data[:, 0] = x
-    data[:, 1] = y
-    data[:, 2] = a*x**2 + b*y**2
-    # compute curvature of sampled saddle region
-    ks = -(4*a**6 * b**6)/(a**4*b**4 + 4*b**4*x**2+4*a**4*y**2)**2
-    
-    return data, ks
+        x, y = np.r_[0., x], np.r_[0., y]
+    data = np.column_stack((x, y, a*x**2 + b*y**2))
+    scalar = 8*a*b / (1 + 4*(a*x)**2 + 4*(b*y)**2)**2
+    return data, scalar

@@ -171,7 +171,7 @@ class scalar_curvature_est:
             rs[j] = T[i, min_k + j] = geodesic distance (as given by Rdist) from ith point to its (min_k + j)st nearest neighbor.
             If rmax is given, then rs[-1] = Rdist[i, max_k] where max_k is the last index s.t. Rdist[i, max_k] <= rmax. If max_k is given, then rs[-1] = Rdist[i, max_k].
             
-        ball_ratios: sequence of estimated ratios of geodesic ball volumes to euclidean ball volumes, where ball_ratios[j] = estimated ratio at radius rs[j] (for ball centered at ith point), which is computed by \hat{y} formula in paper.
+        ball_ratios: sequence of estimated ratios of geodesic ball volumes to euclidean ball volumes, where ball_ratios[j] = estimated ratio at radius rs[j] (for ball centered at ith point), which is computed by \\hat{y} formula in paper.
         '''
         assert 0 <= i < self.N
         assert (rmax is not None and max_k is None) or (rmax is None and max_k is not None) # exactly one of these should be given
@@ -222,7 +222,7 @@ class scalar_curvature_est:
         -------
         rs: sequence of radii where rs[j] = self.T[i, j+1] = geodesic distance (as given by Rdist) from ith point to its (j+1)st nearest neighbor. If rmax is given, then rs[-1] = Rdist[i, max_k] where max_k is the last index s.t. Rdist[i, max_k] <= rmax. If max_k is given, then rs[-1] = Rdist[i, max_k].
         
-        ball_volumes: sequence of estimated geodesic ball volumes, where ball_volumes[j] = estimated volume of the ball centered at ith point with radius rs[j]. Calculated using \hat{vol} formula in paper.
+        ball_volumes: sequence of estimated geodesic ball volumes, where ball_volumes[j] = estimated volume of the ball centered at ith point with radius rs[j]. Calculated using \\hat{vol} formula in paper.
         '''
         assert (rmax is not None and max_k is None) or (rmax is None and max_k is not None) # exactly one of these parameters should be given
         assert 0 <= i < self.N
@@ -264,7 +264,7 @@ class scalar_curvature_est:
         self.T: N x N numpy array, where T[i, j] is distance (as given by Rdist) from ith point to its jth nearest neighbor (0th nearest nbr is itself). N is the number of points in the sample.
         self.nbr_matrix: N x N numpy array, where nbr_matrix[i, j] is index of jth nearest neighbor of ith point.
         '''
-        self.T = self.get_Rdist()
+        self.T = self.get_Rdist().copy()  # sorting must preserve pairwise edge identities
         self.nbr_matrix = np.zeros((self.N, self.N))
         for i in range(self.N):
             distances = self.T[i, :]
@@ -310,7 +310,7 @@ class scalar_curvature_est:
         Returns
         -------
         Ss: list of length N if indices is None, or length = len(indices) otherwise.
-            If indices is None, Ss[i] is the scalar curvature estimate at the ith point. Otherwise, Ss[i] is the scalar curvature estimate at the (indices[i])th point. If avg_k = 0 and version = 2, this corresponds exactly to \hat{S} in paper.
+            If indices is None, Ss[i] is the scalar curvature estimate at the ith point. Otherwise, Ss[i] is the scalar curvature estimate at the (indices[i])th point. If avg_k = 0 and version = 2, this corresponds exactly to \\hat{S} in paper.
             If avg_k > 0, then the ball-volume ratio estimate at radius r_j (for each j) is averaged with the jth ball-volume estimate for the nearest avg_k neighbors. Then quadratic curve is fitted as usual.
             
         errs: list of floats, only returned if with_error is True (default False)
@@ -348,7 +348,7 @@ class scalar_curvature_est:
         Returns
         -------
         C: float
-            The quadratic coefficient of a polynomial of form 1 + C*r^2 that we fit to the data (r_i, y_i = estimated ball ratio at radius r_i), where rs, ys are what's returned by ball_ratios function. If version = 2 and avg_k = 0, this corresponts exactly to \hat{C} in paper. If avg_k > 0, then the ball-volume ratio estimate at radius r_j (for each j) is averaged with the jth ball-volume ratio estimate for the nearest avg_k neighbors. Then quadratic curve is fitted as usual.
+            The quadratic coefficient of a polynomial of form 1 + C*r^2 that we fit to the data (r_i, y_i = estimated ball ratio at radius r_i), where rs, ys are what's returned by ball_ratios function. If version = 2 and avg_k = 0, this corresponts exactly to \\hat{C} in paper. If avg_k > 0, then the ball-volume ratio estimate at radius r_j (for each j) is averaged with the jth ball-volume ratio estimate for the nearest avg_k neighbors. Then quadratic curve is fitted as usual.
             
         error: float, only returned if with_error is True (default False)
                fit error between the curve 1 + Cr^2 and the (rs, ball_ratios) data points. The error is computed as the average difference between 1 + Cr^2 and ball_ratio[r], averaged over the data points.

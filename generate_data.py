@@ -1,611 +1,349 @@
-import numpy as np
-import src.manifold as manifold
-import matplotlib.pyplot as plt
-from sklearn import neighbors
-import torch
-from torch_geometric.data import Data
-from src.curvature import *
-import os
+"""Generate independent full graphs before extracting rooted neighborhoods."""
+
 import argparse
-from gtda.graphs import KNeighborsGraph
-from scipy import sparse
+from pathlib import Path
 
-def get_ball_ratio_features_rmax(N, sce, features_max_k, rmax):
-    r_values = np.linspace(0, rmax, features_max_k)
-    v_i = [] # list of ball ratios for each vertex
-    for i in range(N):
-        nbr_distances, ball_ratios = sce.ball_ratios(i, rmax=rmax)
-        # linearly space r values from 0 to rmax based on features_max_k
-        # for each r_value take the ball_volume of closest radius
-        ball_ratios = np.array([ball_ratios[np.argmin(np.abs(nbr_distances - r))] for r in r_values])
-        v_i.append(ball_ratios)
-    v_i = np.array(v_i)
-    return v_i
+import numpy as np
+import torch
 
-def get_ball_ratio_features(N, sce, features_max_k):
-    v_i = [] # list of features for each vertex
-    for i in range(N):
-        _, ball_ratios = sce.ball_ratios(i=i, max_k=features_max_k)
-        v_i.append(ball_ratios)
-    v_i = np.array(v_i)
-    return v_i
-
-def get_e_radius_features(N, sce, features_max_k, rmax):
-    pairwise_dists = sce.Rdist
-    # create features_max_k bins from 0 to max_pairwise_dist
-    bins = np.linspace(0, rmax, features_max_k+1)
-    # for each vertex, compute number of elements in each bin
-    v_i = []
-    for i in range(N):
-        hist, _ = np.histogram(pairwise_dists[i], bins=bins)
-        # normalize histogram by number of points in this subpatch
-        hist = hist/pairwise_dists.shape[0]
-        v_i.append(hist)
-    v_i = np.array(v_i)
-    return v_i
-
-def get_nbr_distance_features(N, sce, features_max_k):
-    v_i = [] # list of features for each vertex
-    for i in range(N):
-        features, _ = sce.nbr_distances(i=i, max_k=features_max_k)
-        v_i.append(features)
-    v_i = np.array(v_i)
-    return v_i
-
-def get_features(sce, N, features_max_k, feature_type, rmax=None):
-    assert feature_type in ['ball_ratios', 'nbr_distances', 'e_radius']
-    # ball ratio features
-    if feature_type == 'ball_ratios':
-        if rmax is not None:
-            v_i = get_ball_ratio_features_rmax(N=N, sce=sce, features_max_k=features_max_k, rmax=rmax)
-            return v_i, sce
-        else:
-            v_i = get_ball_ratio_features(N=N, sce=sce, features_max_k=features_max_k)
-            return v_i, sce
-    
-    # e-rad features
-    if feature_type == 'e_radius':
-        assert rmax is not None, 'rmax must be specified for e_radius features'
-        v_i = get_e_radius_features(N=N, sce=sce, features_max_k=features_max_k, rmax=rmax)
-        return v_i, sce
-    
-    # nbr distance features
-    if feature_type == 'nbr_distances':
-        v_i = get_nbr_distance_features(N=N, sce=sce, features_max_k=features_max_k)
-        return v_i, sce
+from src import manifold as M
+from src.graphs import build_graph
 
 
-def adjmat_to_edgelist(adjmat):
-    rows, cols = adjmat.nonzero()
-    edges = np.array([rows, cols]).T
-    edge_attrs = np.array(adjmat[rows, cols]).T
-    return edges, edge_attrs
+def _size(N, density, area):
+    return int(area * density) if density is not None else int(N)
 
 
-def create_sphere_dataset(
-        R, 
-        N, 
-        sampling_density,
+def _finish(
+    x,
+    y,
+    interior,
+    family,
+    metric,
+    k,
+    epsilon,
+    features_max_k,
+    device,
+    path,
+    features,
+    rmax,
+    **kwargs,
+):
+    graph = build_graph(
+        x,
+        np.broadcast_to(y, (len(x),)).copy(),
         k,
-        epsilon, 
-        d=2, 
-        features_max_k=20, 
-        device='cpu', 
-        path=None, 
-        features='nbr_distances', 
-        rmax=None
-    ):
-    # if sampling_density is specified, overwrite N
-    if sampling_density is not None:
-        area = manifold.Sphere.S2_area(R)
-        N = int(sampling_density * area)
-        print(f'Computed N based on sampling density: {N}')
-    # print summary of paramters
-    print(f'Creating sphere dataset with radius {R}, N={N}, k={k}, epsilon={epsilon}, features={features}, rmax={rmax}')
-    # Sample from manifold
-    X = manifold.Sphere.sample(N=N, n=d, R=R)
-    sce = scalar_curvature_est(n=d, X=X, n_nbrs=k, Rdist=None, verbose=True)
-    # grab adjacency matrix for graph
-    if epsilon is None: 
-        # kNN graph
-        print('Computing kNN graph')
-        adjacency_mat = neighbors.kneighbors_graph(X, n_neighbors=k, mode='distance', include_self=False)
-    else:
-        # radius neighbors graph
-        print('Computing radius neighbors graph')
-        graph_constructor = neighbors.NearestNeighbors(radius=epsilon, metric='euclidean')
-        adjacency_mat = graph_constructor.fit(X).radius_neighbors_graph(X, radius=epsilon, mode='distance')
-    # Convert adjacency matrix to edge list
-    edge_list, edge_attrs = adjmat_to_edgelist(adjacency_mat)
-    edge_list = torch.tensor(edge_list).to(device)
-    edge_attrs = torch.tensor(edge_attrs).to(device)
-    # get node features
-    node_features, _ = get_features(sce=sce, N=N, features_max_k=features_max_k, feature_type=features, rmax=rmax)
-    node_features = torch.tensor(node_features).to(device)
-    # Create node labels (scalar curvature in this case)
-    curvature = (d)*(d-1)/(R ** 2)
-    node_labels = np.ones((node_features.shape[0], 1)) * curvature
-    node_labels = torch.tensor(node_labels).to(device)
-    # print(edge_list.shape, edge_attrs.shape, node_features.shape, node_labels.shape)
-    assert edge_list.shape == (N*k, 2) or epsilon is not None
-    assert edge_attrs.shape == (N*k,1) or epsilon is not None
-    assert node_labels.shape == (N,1)
-
-    sphere_data = Data(x=node_features, edge_index=edge_list, edge_attr=edge_attrs, y=node_labels)
+        features_max_k,
+        epsilon=epsilon,
+        features=features,
+        rmax=rmax,
+        **kwargs,
+    )
+    graph.interior = torch.as_tensor(interior, dtype=torch.bool)
     if path is not None:
-        data_dict = {
-            "coords" : X,
-            "graph" : sphere_data
-        }
-        torch.save(data_dict, path)
-    return sphere_data, X
-
-
-def create_torus_dataset(
-        inner_radius, 
-        outer_radius, 
-        N, 
-        sampling_density,
-        k,
-        epsilon, 
-        features_max_k=20, 
-        device='cpu', 
-        path=None, 
-        features='nbr_distances', 
-        rmax=None
-    ):
-    # if sampling_density is specified, overwrite N
-    if sampling_density is not None:
-        area = manifold.Torus.area(inner_radius, outer_radius)
-        N = int(sampling_density * area)
-        print(f'Computed N based on sampling density: {N}')
-    # print summary of paramters
-    print(f'Creating torus dataset with inner radius {inner_radius}, outer radius {outer_radius}, N={N}, k={k}, epsilon={epsilon}, features={features}, rmax={rmax}')
-    # Sample from manifold
-    X, thetas = manifold.Torus.sample(N, inner_radius, outer_radius)
-    sce = scalar_curvature_est(n=2, X=X, n_nbrs=k, Rdist=None, verbose=True)
-    # grab adjacency matrix for kNN graph
-    if epsilon is None:
-        # kNN graph
-        print('Computing kNN graph')
-        adjacency_mat = neighbors.kneighbors_graph(X, n_neighbors=k, mode='distance', include_self=False)
-    else:
-        # radius neighbors graph
-        print('Computing radius neighbors graph')
-        graph_constructor = neighbors.NearestNeighbors(radius=epsilon, metric='euclidean')
-        adjacency_mat = graph_constructor.fit(X).radius_neighbors_graph(X, radius=epsilon, mode='distance')
-    # Convert adjacency matrix to edge list
-    edge_list, edge_attrs = adjmat_to_edgelist(adjacency_mat)
-    edge_list = torch.tensor(edge_list).to(device)
-    edge_attrs = torch.tensor(edge_attrs).to(device)
-    # get node features
-    node_features, _ = get_features(sce=sce, N=N, features_max_k=features_max_k, feature_type=features, rmax=rmax)
-    node_features = torch.tensor(node_features).to(device)
-    # Create node labels (scalar curvature in this case)
-    node_labels = np.expand_dims(manifold.Torus.exact_curvatures(thetas, inner_radius, outer_radius), -1)
-    node_labels = torch.tensor(node_labels).to(device)
-    # print(edge_list.shape, edge_attrs.shape, node_features.shape, node_labels.shape)
-    assert edge_list.shape == (N*k, 2) or epsilon is not None
-    assert edge_attrs.shape == (N*k,1) or epsilon is not None
-    assert node_labels.shape == (N,1)
-
-    torus_data = Data(x=node_features, edge_index=edge_list, edge_attr=edge_attrs, y=node_labels)
-    if path is not None:
-        data_dict = {
-            "coords" : X,
-            "graph" : torus_data
-        }
-        torch.save(data_dict, path)
-    return torus_data, X
-
-
-def create_euclidean_dataset(
-        N, 
-        sampling_density,
-        d, 
-        rad, 
-        k, 
-        epsilon,
-        features_max_k=20, 
-        device='cpu', 
-        path=None, 
-        features='nbr_distances', 
-        rmax=None
-    ):
-    # if sampling_density is specified, overwrite N
-    if sampling_density is not None:
-        area = manifold.Euclidean.R2_area(rad)
-        N = int(sampling_density * area)
-        print(f'Computed N based on sampling density: {N}')
-    # print summary of paramters
-    print(f'Creating euclidean dataset with dimension {d}, radius {rad}, N={N}, k={k}, epsilon={epsilon}, features={features}, rmax={rmax}')
-    # Sample from manifold
-    X = manifold.Euclidean.sample(N=N, n=d, R=rad)
-    sce = scalar_curvature_est(n=d, X=X, n_nbrs=k, Rdist=None, verbose=True)
-    # grab adjacency matrix for graph
-    if epsilon is None:
-        # kNN graph
-        print('Computing kNN graph')
-        adjacency_mat = neighbors.kneighbors_graph(X, n_neighbors=k, mode='distance', include_self=False)
-    else:
-        print('Computing radius neighbors graph')
-        # radius neighbors graph
-        graph_constructor = neighbors.NearestNeighbors(radius=epsilon, metric='euclidean')
-        adjacency_mat = graph_constructor.fit(X).radius_neighbors_graph(X, radius=epsilon, mode='distance')
-    # Convert adjacency matrix to edge list
-    edge_list, edge_attrs = adjmat_to_edgelist(adjacency_mat)
-    edge_list = torch.tensor(edge_list).to(device)
-    edge_attrs = torch.tensor(edge_attrs).to(device)
-    # get node features
-    node_features, _ = get_features(sce=sce, N=N, features_max_k=features_max_k, feature_type=features, rmax=rmax)
-    node_features = torch.tensor(node_features).to(device)
-    # Create node labels (scalar curvature in this case)
-    node_labels = np.zeros((node_features.shape[0], 1))
-    node_labels = torch.tensor(node_labels).to(device)
-
-    assert edge_list.shape == (N*k, 2) or epsilon is not None
-    assert edge_attrs.shape == (N*k,1) or epsilon is not None
-    assert node_labels.shape == (N,1)
-
-    euclidean_data = Data(x=node_features, edge_index=edge_list, edge_attr=edge_attrs, y=node_labels)
-    if path is not None:
-        data_dict = {
-            "coords" : X,
-            "graph" : euclidean_data
-        }
-        torch.save(data_dict, path)
-    return euclidean_data, X
+        # Use a weights_only-compatible format. No pickled PyG objects required.
+        torch.save(
+            {
+                "version": 2,
+                "graph": graph.to_dict(),
+                "coords": torch.from_numpy(x),
+                "family": family,
+                "metric": metric,
+                "features": features,
+            },
+            path,
+        )
+    return graph.to(device), x
 
 
 def create_poincare_dataset(
-        N, 
-        sampling_density,
-        K, 
-        k, 
+    N,
+    sampling_density,
+    K,
+    k,
+    epsilon,
+    Rh,
+    features_max_k=20,
+    device="cpu",
+    path=None,
+    features="nbr_distances",
+    rmax=None,
+):
+    n = _size(N, sampling_density, M.PoincareDisk.area(Rh, K))
+    x = M.PoincareDisk.sample(n, K, Rh)
+    R = 1 / np.sqrt(-K)
+    rad = 2 * R * np.arctanh(np.linalg.norm(x, axis=1) / R)
+    return _finish(
+        x,
+        2 * K,
+        rad < 0.85 * Rh,
+        "poincare",
+        "intrinsic",
+        k,
         epsilon,
-        Rh, 
-        features_max_k=20, 
-        device='cpu', 
-        path=None, 
-        features='nbr_distances', 
-        rmax=None
-    ):
-    # if sampling_density is specified, overwrite N
-    if sampling_density is not None:
-        area = manifold.PoincareDisk.area(Rh, K)
-        N = int(sampling_density * area)
-        print(f'Computed N based on sampling density: {N}')
-    # print summary of paramters
-    print(f'Creating poincare dataset with curvature {K}, Rh={Rh}, N={N}, k={k}, epsilon={epsilon}, features={features}, rmax={rmax}')
-    X = manifold.PoincareDisk.sample(N=N, K=K, Rh=Rh)
-    # data isn't embedded in euclidean space --> need to compute hyperbolic distances for kNN
-    geodesic_distances = manifold.PoincareDisk.Rdist_array(X, K=K) # true geodesic distances
-    
-    sce = scalar_curvature_est(n=2, X=X, n_nbrs=k, geodist=geodesic_distances, verbose=True)
-    # grab rdist
-    Rdist = sparse.csr_matrix(sce.nbr_distances_mat())
-    # create graph
-    if epsilon is None:
-        # kNN graph
-        print('Computing kNN graph')
-        knn_graph = KNeighborsGraph(n_neighbors=k, metric='precomputed', mode='distance')
-        adjacency_mat = knn_graph.fit_transform([Rdist])[0]
-    else:
-        # radius neighbors graph
-        print('Computing radius neighbors graph')
-        graph_constructor = neighbors.NearestNeighbors(radius=epsilon, metric='precomputed')
-        adjacency_mat = graph_constructor.fit(Rdist).radius_neighbors_graph(Rdist, epsilon, mode='distance')
-    edge_list, edge_attrs = adjmat_to_edgelist(adjacency_mat)
-    edge_list = torch.tensor(edge_list).to(device)
-    edge_attrs = torch.tensor(edge_attrs).to(device)
-    # get node features
-    node_features, _ = get_features(sce=sce, N=N, features_max_k=features_max_k, feature_type=features, rmax=rmax)
-    node_features = torch.tensor(node_features).to(device)
-    # Create node labels (scalar curvature in this case)
-    node_labels = np.ones((N, 1)) * K
-    node_labels = torch.tensor(node_labels).to(device)
+        features_max_k,
+        device,
+        path,
+        features,
+        rmax,
+        disk_K=K,
+    )
 
-    assert edge_list.shape == (N*k, 2) or epsilon is not None
-    assert edge_attrs.shape == (N*k,1) or epsilon is not None
-    assert node_labels.shape == (N,1)
 
-    poincare_data = Data(x=node_features, edge_index=edge_list, edge_attr=edge_attrs, y=node_labels)
-    if path is not None:
-        data_dict = {
-            "coords" : X,
-            "graph" : poincare_data
-        }
-        torch.save(data_dict, path)
-    return poincare_data, X
+def create_sphere_dataset(
+    R,
+    N,
+    sampling_density,
+    k,
+    epsilon,
+    d=2,
+    features_max_k=20,
+    device="cpu",
+    path=None,
+    features="nbr_distances",
+    rmax=None,
+    metric="intrinsic",
+):
+    if R <= 0 or d != 2 or metric not in ("intrinsic", "chord"):
+        raise ValueError("Expected a two-sphere of positive radius and a valid metric")
+    n = _size(N, sampling_density, M.Sphere.S2_area(R))
+    x = M.Sphere.sample(n, d, R=R)
+    return _finish(
+        x,
+        2 / R**2,
+        np.ones(n, bool),
+        "sphere",
+        metric,
+        k,
+        epsilon,
+        features_max_k,
+        device,
+        path,
+        features,
+        rmax,
+        sphere_radius=R if metric == "intrinsic" else None,
+    )
+
+
+def create_euclidean_dataset(
+    N,
+    sampling_density,
+    d,
+    rad,
+    k,
+    epsilon,
+    features_max_k=20,
+    device="cpu",
+    path=None,
+    features="nbr_distances",
+    rmax=None,
+):
+    if d != 2 or rad <= 0:
+        raise ValueError("Expected a disk of positive radius")
+    n = _size(N, sampling_density, M.Euclidean.R2_area(rad))
+    x = M.Euclidean.sample(n, d, R=rad)
+    return _finish(
+        x,
+        0.0,
+        np.linalg.norm(x, axis=1) < 0.85 * rad,
+        "euclidean",
+        "intrinsic",
+        k,
+        epsilon,
+        features_max_k,
+        device,
+        path,
+        features,
+        rmax,
+    )
+
+
+def create_torus_dataset(
+    inner_radius,
+    outer_radius,
+    N,
+    sampling_density,
+    k,
+    epsilon,
+    features_max_k=20,
+    device="cpu",
+    path=None,
+    features="nbr_distances",
+    rmax=None,
+):
+    if not 0 < inner_radius < outer_radius:
+        raise ValueError("Expected 0 < inner_radius < outer_radius")
+    n = _size(N, sampling_density, M.Torus.area(inner_radius, outer_radius))
+    x, theta = M.Torus.sample(n, inner_radius, outer_radius)
+    y = M.Torus.exact_curvatures(theta, inner_radius, outer_radius)
+    return _finish(
+        x,
+        y,
+        np.ones(n, bool),
+        "torus",
+        "chord",
+        k,
+        epsilon,
+        features_max_k,
+        device,
+        path,
+        features,
+        rmax,
+    )
 
 
 def create_hyperbolic_dataset(
-        N, 
-        sampling_density,
-        k, 
+    N,
+    sampling_density,
+    k,
+    epsilon,
+    features_max_k=20,
+    device="cpu",
+    path=None,
+    features="nbr_distances",
+    rmax=None,
+):
+    # Sample accepts |u| <= B/2 by default. Use the area of that same region.
+    n = _size(N, sampling_density, M.Hyperboloid.area(a=2, c=1, B=1))
+    x = M.Hyperboloid.sample(n)
+    return _finish(
+        x,
+        M.Hyperboloid.S(x[:, 2]),
+        np.abs(x[:, 2]) < 0.85,
+        "hyperboloid",
+        "chord",
+        k,
         epsilon,
-        features_max_k=20, 
-        device='cpu', 
-        path=None, 
-        features='nbr_distances', 
-        rmax=None
-    ):
-    # if sampling_density is specified, compute N
-    if sampling_density is not None:
-        area = manifold.Hyperboloid.area(a=2, c=1, B=2)
-        N = int(sampling_density * area)
-        print(f'Computed N based on sampling density: {N}')
-    # print summary of paramters
-    print(f'Creating hyperbolic dataset with N={N}, k={k}, epsilon={epsilon}, features={features}, rmax={rmax}')
-    X = manifold.Hyperboloid.sample(N=N)
-    sce = scalar_curvature_est(n=2, X=X, n_nbrs=k, Rdist=None, verbose=True)
-    # grab adjacency matrix for graph
-    if epsilon is None:
-        # kNN graph
-        print('Computing kNN graph')
-        adjacency_mat = neighbors.kneighbors_graph(X, n_neighbors=k, mode='distance', include_self=False)
-    else:
-        # radius neighbors graph
-        print('Computing radius neighbors graph')
-        graph_constructor = neighbors.NearestNeighbors(radius=epsilon, metric='euclidean')
-        adjacency_mat = graph_constructor.fit(X).radius_neighbors_graph(X, radius=epsilon, mode='distance')
-
-    # Convert adjacency matrix to edge list
-    edge_list, edge_attrs = adjmat_to_edgelist(adjacency_mat)
-    edge_list = torch.tensor(edge_list).to(device)
-    edge_attrs = torch.tensor(edge_attrs).to(device)
-    # get node features
-    node_features, _ = get_features(sce=sce, N=N, features_max_k=features_max_k, feature_type=features, rmax=rmax)
-    node_features = torch.tensor(node_features).to(device)
-    # Create node labels (scalar curvature in this case)
-    node_labels = np.expand_dims(manifold.Hyperboloid.S(X[:, -1]), -1)
-    node_labels = torch.tensor(node_labels).to(device)
-
-    assert edge_list.shape == (N*k, 2) or epsilon is not None
-    assert edge_attrs.shape == (N*k,1) or epsilon is not None
-    assert node_labels.shape == (N,1)
-
-    hyperbolic_data = Data(x=node_features, edge_index=edge_list, edge_attr=edge_attrs, y=node_labels)
-    if path is not None:
-        data_dict = {
-            "coords" : X,
-            "graph" : hyperbolic_data
-        }
-        torch.save(data_dict, path)
-    return hyperbolic_data, X
+        features_max_k,
+        device,
+        path,
+        features,
+        rmax,
+    )
 
 
 def create_paraboloid_dataset(
-        N, 
-        k, 
+    N,
+    k,
+    epsilon,
+    a,
+    b,
+    features_max_k=20,
+    device="cpu",
+    path=None,
+    features="nbr_distances",
+    rmax=None,
+    sampling_density=None,
+):
+    if not a > 0 > b:
+        raise ValueError("Expected a positive and b negative")
+    n = _size(N, sampling_density, M.saddle_area(a, b))
+    x, y = M.paraboloid(n=n, a=a, b=b)
+    return _finish(
+        x,
+        y,
+        np.max(np.abs(x[:, :2]), axis=1) < 0.85,
+        "saddle",
+        "chord",
+        k,
         epsilon,
-        a,
-        b,
-        features_max_k=20, 
-        device='cpu', 
-        path=None, 
-        features='nbr_distances', 
-        rmax=None
-    ):
-    assert a > 0 and b < 0, 'a must be positive and b must be negative for paraboloid to be a saddle surface'
-    X, ks = manifold.paraboloid(n=N, a=a, b=b)
-    sce = scalar_curvature_est(n=2, X=X, n_nbrs=k, Rdist=None, verbose=True)
-    # grab adjacency matrix for graph
-    if epsilon is None:
-        # kNN graph
-        adjacency_mat = neighbors.kneighbors_graph(X, n_neighbors=k, mode='distance', include_self=False)
-    else:
-        # radius neighbors graph
-        graph_constructor = neighbors.NearestNeighbors(radius=epsilon, metric='euclidean')
-        adjacency_mat = graph_constructor.fit(X).radius_neighbors_graph(X, radius=epsilon, mode='distance')
-    
-    # Convert adjacency matrix to edge list
-    edge_list, edge_attrs = adjmat_to_edgelist(adjacency_mat)
-    edge_list = torch.tensor(edge_list).to(device)
-    edge_attrs = torch.tensor(edge_attrs).to(device)
-    # get node features
-    node_features, _ = get_features(sce=sce, N=N, features_max_k=features_max_k, feature_type=features, rmax=rmax)
-    node_features = torch.tensor(node_features).to(device)
-    # Create node labels (scalar curvature in this case)
-    node_labels = torch.tensor(ks).unsqueeze(1).to(device)
-    assert edge_list.shape == (N*k, 2) or epsilon is not None
-    assert edge_attrs.shape == (N*k,1) or epsilon is not None
-    assert node_labels.shape == (N,1)
+        features_max_k,
+        device,
+        path,
+        features,
+        rmax,
+    )
 
-    paraboloid_data = Data(x=node_features, edge_index=edge_list, edge_attr=edge_attrs, y=node_labels)
-    if path is not None:
-        data_dict = {
-            "coords" : X,
-            "graph" : paraboloid_data
-        }
-        torch.save(data_dict, path)
-    return paraboloid_data, X
 
+FAMILIES = {
+    "poincare": create_poincare_dataset,
+    "sphere": create_sphere_dataset,
+    "euclidean": create_euclidean_dataset,
+    "torus": create_torus_dataset,
+    "saddle": create_paraboloid_dataset,
+    "hyperboloid": create_hyperbolic_dataset,
+}
+
+
+def configurations(split):
+    """Different curvatures and shape parameters across splits, fresh clouds throughout."""
+    magnitudes = {
+        "train": np.arange(0.25, 2.01, 0.25),
+        "val": [0.375, 1.875],
+        "test": [0.625, 1.625],
+    }[split]
+    for value in magnitudes:
+        yield "poincare", {"K": -value, "Rh": 2}
+        yield "sphere", {"R": 1 / np.sqrt(value)}
+    yield "euclidean", {"d": 2, "rad": 2.0}
+    yield "hyperboloid", {}
+    shapes = {"train": [0.7, 1.0, 1.3], "val": [0.85], "test": [1.15]}[split]
+    for t in shapes:
+        yield "torus", {"inner_radius": t, "outer_radius": 2.0}
+        yield "saddle", {"a": t, "b": -1.0}
+
+
+def generate(
+    output_dir,
+    *,
+    families,
+    repeats,
+    density_range,
+    sampling_density,
+    N,
+    seed,
+    sphere_metric="intrinsic",
+    **graph_args,
+):
+    if repeats <= 0 or not (0 < density_range[0] <= density_range[1]):
+        raise ValueError("Choose positive repeats and an ordered positive density range")
+    if sampling_density is not None and sampling_density <= 0:
+        raise ValueError("sampling_density must be positive")
+    out = Path(output_dir)
+    if any(out.glob("*/*.pt")):
+        raise FileExistsError("Choose an empty output directory to avoid mixing graph splits")
+    density_rng = np.random.default_rng(seed)
+    np.random.seed(seed)
+    for split in ("train", "val", "test"):
+        folder = out / split
+        folder.mkdir(exist_ok=True, parents=True)
+        for rep in range(repeats):
+            # Cross each density draw with every geometry, avoiding chance correlations.
+            rho = sampling_density
+            if rho is None and N is None:
+                rho = density_rng.uniform(*density_range)
+            for j, (family, params) in enumerate(configurations(split)):
+                if family not in families:
+                    continue
+                if family == "sphere":
+                    params["metric"] = sphere_metric
+                path = folder / f"{family}_{j:02d}_{rep:02d}.pt"
+                graph, _ = FAMILIES[family](
+                    N=N, sampling_density=rho, path=path, **params, **graph_args
+                )
+                print(f"{path}  N={graph.num_nodes}  density={rho}  {params}", flush=True)
 
 
 def main():
-    argparser = argparse.ArgumentParser(
-        description='Generate data for curvature estimation experiments'
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output_dir", default="data")
+    size = parser.add_mutually_exclusive_group()
+    size.add_argument("--N", type=int, help="Fixed count control (confounds area and density)")
+    size.add_argument("--sampling_density", type=float)
+    size.add_argument("--density_range", type=float, nargs=2, default=(50.0, 100.0))
+    parser.add_argument("--families", nargs="+", choices=list(FAMILIES), default=list(FAMILIES))
+    parser.add_argument("--sphere_metric", choices=["intrinsic", "chord"], default="intrinsic")
+    parser.add_argument("--repeats", type=int, default=2)
+    parser.add_argument("--seed", type=int, default=11202022)
+    parser.add_argument("--k", type=int, default=32)
+    parser.add_argument("--epsilon", type=float)
+    parser.add_argument("--features_max_k", type=int, default=20)
+    parser.add_argument(
+        "--features", choices=["nbr_distances", "ball_ratios", "e_radius"], default="nbr_distances"
     )
-    argparser.add_argument(
-        '--output_dir', 
-        type=str, 
-        default='data', 
-        help='Directory to save generated data'
-    )
-    argparser.add_argument(
-        '--N', 
-        type=int, 
-        default=5000, 
-        help='Number of nodes in the graph for each manifold'
-    )
-    argparser.add_argument(
-        '--sampling_density', 
-        type=float, 
-        default=None, 
-        help='Sampling density for each manifold. If specified, N is computed based on sampling density'
-    )
-    argparser.add_argument(
-        '--k', 
-        type=int, 
-        default=10, 
-        help='Number of neighbors for each node in the graph'
-    )
-    argparser.add_argument(
-        '--epsilon',
-        type=float,
-        default=None,
-        help='Epsilon for epsilon graph construction'
-    )
-    argparser.add_argument(
-        '--features_max_k',
-        type=int,
-        default=20,
-        help='Maximum k for computing ball ratios'
-    )
-    argparser.add_argument(
-        '--features',
-        type=str,
-        choices=['ball_ratios', 'nbr_distances', 'e_radius'],
-        help='node features to create'
-    )
-    argparser.add_argument(
-        '--rmax',
-        default=None,
-    )
+    parser.add_argument("--rmax", type=float)
+    generate(**vars(parser.parse_args()))
 
-    args = argparser.parse_args()
-    output_dir = args.output_dir
 
-    N = args.N # Number of nodes
-    sampling_density = args.sampling_density
-    k = args.k # Number of neighbors
-    epsilon = args.epsilon # Epsilon for epsilon graph construction. If none, use kNN graph
-    
-    features = args.features
-    features_max_k = args.features_max_k # Maximum k for computing ball ratios
-    rmax = float(args.rmax) if args.rmax is not None else None
-
-    if not os.path.exists(output_dir):
-        os.makedirs(output_dir)
-                    # edge_attrs = torch.exp(-1*edge_attrs) # edge attributes are distances, so we want to convert to affinities
-
-    # Create 2-sphere data
-    # d = 2
-    # rs = [2.82, 2, 1.633, 1.414, 1.265, 1.15, 1.069, 1] # curvatures [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0]
-    # for R in rs:
-    #     create_sphere_dataset(
-    #         R=R, 
-    #         N=N,
-    #         sampling_density=sampling_density, 
-    #         k=k, 
-    #         epsilon=epsilon,
-    #         d=d, 
-    #         path=os.path.join(output_dir, f'sphere_dim_{d}_rad_{R}_nodes_{N}_k_{k}.pt'), 
-    #         features_max_k=features_max_k, 
-    #         features=features, 
-    #         rmax=rmax
-    #     )
-    # rs = [2.31, 1.032]
-    # for R in rs:
-    #     create_sphere_dataset(
-    #         R=R, 
-    #         N=N, 
-    #         sampling_density=sampling_density,
-    #         k=k, 
-    #         epsilon=epsilon,
-    #         d=d, 
-    #         path=os.path.join(output_dir, f'sphere_dim_{d}_rad_{R}_nodes_{N}_k_{k}.pt'), 
-    #         features_max_k=features_max_k, 
-    #         features=features, 
-    #         rmax=rmax
-    #     )
-    # rads = [(1, 2)]
-    # for inner_radius, outer_radius in rads:
-    #     create_torus_dataset(
-    #         inner_radius=inner_radius, 
-    #         outer_radius=outer_radius, 
-    #         N=N, 
-    #         sampling_density=sampling_density,
-    #         k=k, 
-    #         epsilon=epsilon,
-    #         path=os.path.join(output_dir, f'torus_inrad_{inner_radius}_outrad_{outer_radius}_nodes_{N}_k_{k}.pt'), 
-    #         features_max_k=features_max_k, 
-    #         features=features, 
-    #         rmax=rmax
-    #     )
-    # # Create euclidean data
-    # rad = 1
-    # d = 2
-    # create_euclidean_dataset(
-    #     N=N, 
-    #     sampling_density=sampling_density,
-    #     d=d, 
-    #     rad=rad, 
-    #     k=k, 
-    #     epsilon=epsilon,
-    #     path=os.path.join(output_dir, f'euclidean_dim_{d}_rad_{rad}_nodes_{N}_k_{k}.pt'), 
-    #     features_max_k=features_max_k, 
-    #     features=features, 
-    #     rmax=rmax
-    # )
-    # Create poincare data
-    Rh = 2
-    Ks = [-0.25, -0.5, -0.75, -1.0, -1.25, -1.5, -1.75, -2.0]
-    for K in Ks:
-        create_poincare_dataset(
-            N=N, 
-            sampling_density=sampling_density,
-            K=K, 
-            k=k, 
-            epsilon=epsilon,
-            Rh=Rh, 
-            path=os.path.join(output_dir, f'poincare_K_{K}_nodes_{N}_Rh_{Rh}_k_{k}.pt'), 
-            features_max_k=features_max_k, 
-            features=features, 
-            rmax=rmax
-        )
-    Ks = [-0.375, -1.875]
-    for K in Ks:
-        create_poincare_dataset(
-            N=N, 
-            sampling_density=sampling_density,
-            K=K, 
-            k=k, 
-            epsilon=epsilon,
-            Rh=Rh, 
-            path=os.path.join(output_dir, f'poincare_K_{K}_nodes_{N}_Rh_{Rh}_k_{k}.pt'), 
-            features_max_k=features_max_k, 
-            features=features, 
-            rmax=rmax
-        )
-    # Create hyperbolic data
-    # create_hyperbolic_dataset(
-    #     N=N, 
-    #     sampling_density=sampling_density,
-    #     k=k, 
-    #     epsilon=epsilon,
-    #     path=os.path.join(output_dir, f'hyperbolic_nodes_{N}_k_{k}.pt'), 
-    #     features_max_k=features_max_k, 
-    #     features=features, 
-    #     rmax=rmax
-    # )
-
-    # # # create paraboloid data
-    # a = 1
-    # b = -1
-    # create_paraboloid_dataset(
-    #     N=N, 
-    #     k=k, 
-    #     epsilon=epsilon,
-    #     a=a, 
-    #     b=b, 
-    #     path=os.path.join(output_dir, f'paraboloid_nodes_a_{a}_b_{b}_{N}_k_{k}.pt'), 
-    #     features_max_k=features_max_k, 
-    #     features=features, 
-    #     rmax=rmax
-    # )
-    return
-
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

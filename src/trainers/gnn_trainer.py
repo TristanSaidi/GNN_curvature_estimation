@@ -1,204 +1,209 @@
-import torch
-from src.models.gnn import GCNRegressor, GATRegressor, GCNClassifier
-from src.datasets.dataset import ManifoldGraphDataset
-from torch_geometric.loader import DataLoader
-from torch.nn import functional as F
-from tensorboardX import SummaryWriter
-import os
+"""Select a checkpoint by validation loss, then score the reserved test graphs."""
+
+import json
+import random
+from collections import defaultdict
+from pathlib import Path
+
 import numpy as np
-from tqdm import tqdm
-from torch_geometric.data import Dataset
+import torch
+from tensorboardX import SummaryWriter
+from torch.nn import functional as F
 from torch_geometric.loader import DataLoader
-from torch_geometric.utils import k_hop_subgraph
 
-architectures = {
-    'gcn': GCNRegressor,
-    'gcn_clf': GCNClassifier,
-    'gat': GATRegressor
-}
+from src.datasets.dataset import ManifoldGraphDataset
+from src.models.gnn import CurvatureGNN, physical_prediction, uniform_prior
 
-class GNNTrainer(object):
-    def __init__(self, 
-                 data_dir, 
-                 save_dir,
-                 exp_name, 
-                 task,
-                 subgraph_k,
-                 scale_features,
-                 edge_attrs,
-                 architecture,
-                 hidden_channels, # model hyperparameters
-                 degree_features,
-                 batch_size, 
-                 learning_rate,
-                 num_layers,
-                 dropout,
-                 split, 
-                 manifold_split,
-                 device):
-        super(GNNTrainer, self).__init__()
-        self.task = task
-        assert self.task in ['regression', 'classification']
 
-        self.data_dir = data_dir
-        self.save_dir = save_dir
-        self.exp_name = exp_name
-        os.makedirs(self.save_dir, exist_ok=True)
-        self.save_path = os.path.join(self.save_dir, self.exp_name)
-        os.makedirs(self.save_path, exist_ok=True)
-        os.makedirs(os.path.join(self.save_path, 'nn'), exist_ok=True)
-        self.subgraph_k = subgraph_k
-        self.scale_features = scale_features
-        print(f'Scaling features: {self.scale_features}')
-        # assert not ('nbr_distances' not in self.data_dir and self.scale_features), 'Cannot scale features if not using nbr_distances'
-        self.edge_attrs = edge_attrs
-
-        self.hidden_channels = hidden_channels
-        self.num_layers = num_layers
-        self.dropout = dropout
-        self.architecture = 'gcn_clf' if self.task == 'classification' else architecture
-        self.degree_features = degree_features
-        self.batch_size = batch_size
-        self.learning_rate = learning_rate
-        # if random split
-        self.split = split # train/val split pctg
-        # if manifold split
-        self.manifold_split = manifold_split
-
-        self.device = device
-        # setup logging
-        self.train_writer = SummaryWriter(os.path.join(self.save_path, 'logs_train'))
-        self.val_writer = SummaryWriter(os.path.join(self.save_path, 'logs_val'))
-        # load data and 
-        if self.manifold_split:
-            self.load_data_manifoldsplit()
+def summarize(predictions, classification):
+    metrics = {}
+    for name, entries in predictions.items():
+        pred, target = np.array(entries).T
+        stats = {"n": len(pred)}
+        if classification:
+            stats["accuracy"] = float((pred == target).mean())
         else:
-            self.load_data_randsplit()
-        # initialize model
-        self.initialize_model()
+            stats["rmse"] = float(np.sqrt(np.mean((pred - target) ** 2)))
+            stats["mae"] = float(np.mean(np.abs(pred - target)))
+        metrics[name] = stats
+    return metrics
 
-    def load_data_manifoldsplit(self):
-        # load data and split into train and val by manifold
-        data_dir_train = os.path.join(self.data_dir, 'train')
-        data_dir_val = os.path.join(self.data_dir, 'val')
-        train_list = os.listdir(data_dir_train)
-        val_list = os.listdir(data_dir_val)
-        train_data = {}
-        val_data = {}
-        for file in train_list:
-            print(f'Loading file {file} for training...')
-            full_graph = torch.load(os.path.join(data_dir_train, file))
-            train_data[file] = full_graph
-        for file in val_list:
-            print(f'Loading file {file} for validation...')
-            full_graph = torch.load(os.path.join(data_dir_val, file))
-            val_data[file] = full_graph
-        train_dataset = ManifoldGraphDataset(self.task, train_data, self.subgraph_k, degree_features=self.degree_features, subsample_pctg=0.5, scale_features=self.scale_features, edge_attrs=self.edge_attrs)
-        val_dataset = ManifoldGraphDataset(self.task, val_data, self.subgraph_k, degree_features=self.degree_features, subsample_pctg=0.05, scale_features=self.scale_features, edge_attrs=self.edge_attrs)
 
-        self.num_node_features = train_dataset.num_node_features
-        self.train_loader = DataLoader(train_dataset, batch_size=self.batch_size, shuffle=True)
-        self.val_loader = DataLoader(val_dataset, batch_size=self.batch_size, shuffle=True)
+@torch.no_grad()
+def evaluate(model, loader, device):
+    model.eval()
+    classification = model.task == "classification"
+    rows, baseline = defaultdict(list), defaultdict(list)
+    loss, count = 0.0, 0
+    for batch in loader:
+        batch = batch.to(device)
+        out = model(batch)
+        if classification:
+            loss += F.cross_entropy(out, batch.y, reduction="sum").item()
+            pred, target = out.argmax(1), batch.y
+        else:
+            pred, target = physical_prediction(out, batch), batch.scalar
+            loss += F.mse_loss(pred, target, reduction="sum").item()
+        count += len(target)
+        for fam, p, y in zip(batch.family, pred.tolist(), target.tolist()):
+            rows["all"].append((p, y))
+            rows[fam].append((p, y))
+        if model.use_prior and not classification:
+            geo = physical_prediction(uniform_prior(batch), batch)
+            for fam, p, y, ok in zip(
+                batch.family, geo.tolist(), target.tolist(), batch.prior_mask.any(1).tolist()
+            ):
+                if ok:
+                    baseline["all"].append((p, y))
+                    baseline[fam].append((p, y))
+    result = {"loss": loss / count, "model": summarize(rows, classification)}
+    if baseline:
+        result["geometry_only"] = summarize(baseline, False)
+    return result
 
-    def load_data_randsplit(self):
-        # load data and split into train and val randomly (pulling from all manifolds)
-        file_list = os.listdir(self.data_dir)
-        data = {}
-        for file in file_list:
-            full_graph = torch.load(os.path.join(self.data_dir, file))
-            data[file] = full_graph
-        dataset = ManifoldGraphDataset(self.task, data, self.subgraph_k, self.degree_features, scale_features=self.scale_features, edge_attrs=self.edge_attrs)
 
-        self.num_node_features = dataset.num_node_features
-        train_set, val_set = torch.utils.data.random_split(dataset, [int(len(dataset)*self.split), len(dataset) - int(len(dataset)*self.split)])
-        self.train_loader = DataLoader(train_set, batch_size=self.batch_size, shuffle=True)
-        self.val_loader = DataLoader(val_set, batch_size=self.batch_size, shuffle=True)
+def load_checkpoint(path, device="cpu"):
+    state = torch.load(path, map_location=device, weights_only=True)
+    model = CurvatureGNN(**state["model_args"]).to(device)
+    model.load_state_dict(state["model"])
+    model.eval()
+    return model, state["patch_args"]
 
-    def initialize_model(self):
-        in_channels = self.num_node_features
-        hidden_channels = self.hidden_channels
-        self.model = architectures[self.architecture](
-            in_channels = in_channels,
-            hidden_channels = hidden_channels,
-            num_layers = self.num_layers,
-            dropout = self.dropout
-        ).to(self.device)
-        print(f'Number of parameters in model: {sum(p.numel() for p in self.model.parameters() if p.requires_grad)}')
-        self.optimizer = torch.optim.Adam(self.model.parameters(), lr=self.learning_rate, weight_decay=0.001)
-    
-    def train(self, epochs):
-        val_loss_min = float('inf')
-        with tqdm(total=epochs) as pbar:
-            for epoch in range(epochs):
-                train_loss = self.train_epoch()
-                val_loss, acc = self.eval()
-                # log training and validation loss
-                self.train_writer.add_scalar('Loss', train_loss, epoch)
-                self.val_writer.add_scalar('Loss', val_loss, epoch)
-                if self.task == 'classification': self.val_writer.add_scalar('Accuracy', acc, epoch)
-                if val_loss < val_loss_min:
-                    self.save()
-                    val_loss_min = val_loss
-                str = f'Min val loss: {val_loss_min:.2f}, Val acc: {acc:.2f}, Train loss: {train_loss:.2f}' if self.task == 'classification' else f'Min val loss: {val_loss_min:.2f}, Train loss: {train_loss:.2f}'
-                pbar.set_postfix_str(str)
-                pbar.update(1)
 
-    def save(self):
-        state_dict = self.model.state_dict()
-        save_dict = {
-            "model": state_dict,
+class GNNTrainer:
+    def __init__(
+        self,
+        data_dir,
+        save_dir,
+        exp_name,
+        architecture,
+        task,
+        subgraph_k,
+        scale_features,
+        edge_attrs,
+        degree_features,
+        hidden_channels,
+        num_layers,
+        dropout,
+        batch_size,
+        learning_rate,
+        device,
+        seed,
+        scales,
+        limit,
+        geometric_prior,
+        roots_per_graph,
+        families=None,
+    ):
+        random.seed(seed)
+        np.random.seed(seed)
+        torch.manual_seed(seed)
+        self.seed = seed
+        self.device = device
+        self.path = Path(save_dir) / (exp_name or architecture)
+        (self.path / "nn").mkdir(parents=True, exist_ok=True)
+        self.checkpoint = self.path / "nn" / "best_val.pt"
+        self.data_dir = Path(data_dir)
+        self.batch_size = batch_size
+        self.patch_args = {
+            "subgraph_k": subgraph_k,
+            "scale_features": scale_features,
+            "degree_features": degree_features,
+            "task": task,
+            "edge_attrs": edge_attrs,
+            "scales": tuple(scales) if architecture == "motif" else (),
+            "limit": limit,
         }
-        torch.save(save_dict, os.path.join(self.save_path, 'nn/best_val.pt'))
+        self.data_args = dict(roots_per_graph=roots_per_graph, families=families, **self.patch_args)
+        self.train_loader = self.loader("train", 0)
+        self.val_loader = self.loader("val", 1)
+        self.model_args = {
+            "in_channels": self.train_loader.dataset.num_node_features,
+            "architecture": architecture,
+            "task": task,
+            "edge_attrs": edge_attrs,
+            "hidden_channels": hidden_channels,
+            "num_layers": num_layers,
+            "dropout": dropout,
+            "geometric_prior": geometric_prior,
+        }
+        self.model = CurvatureGNN(**self.model_args).to(device)
+        self.optimizer = torch.optim.AdamW(
+            self.model.parameters(), lr=learning_rate, weight_decay=0.001
+        )
+
+    def loader(self, split, offset):
+        data = ManifoldGraphDataset(
+            self.data_dir / split, seed=self.seed + offset, **self.data_args
+        )
+        print(f"{split}  {len(data.graphs)} graphs, {len(data)} roots", flush=True)
+        if (
+            split != "train"
+            and data.num_node_features != self.train_loader.dataset.num_node_features
+        ):
+            raise ValueError("Incompatible node features across splits")
+        return DataLoader(
+            data,
+            batch_size=self.batch_size,
+            shuffle=split == "train",
+            generator=torch.Generator().manual_seed(self.seed + offset),
+        )
 
     def train_epoch(self):
         self.model.train()
-        running_loss = 0.0
-        for data in self.train_loader:
-            data = data.to(self.device)
-            self.optimizer.zero_grad()
-            x, edge_index, edge_attrs, batch, y = data.x.float(), data.edge_index, data.edge_attr.float(), data.batch, data.y.float()
-            # forward pass
-            y_hat = self.model(x=x, edge_index=edge_index, edge_weight=edge_attrs, batch=batch)
-            # loss
-            if self.task == 'classification':
-                # in this case, y contains class indices
-                loss = F.cross_entropy(y_hat, y.long())
-            elif self.task == 'regression':
-                # in this case, y contains scalar values
-                loss = F.mse_loss(y_hat.squeeze(1), y, reduction='mean')
+        loss_sum = 0.0
+        for batch in self.train_loader:
+            batch = batch.to(self.device)
+            self.optimizer.zero_grad(set_to_none=True)
+            if self.model.task == "classification":
+                loss = F.cross_entropy(self.model(batch), batch.y)
+            elif self.model.use_prior:
+                out, backup = self.model(batch, return_aux=True)
+                loss = F.mse_loss(out, batch.y) + F.mse_loss(backup, batch.y)
+            else:
+                loss = F.mse_loss(self.model(batch), batch.y)
+            if not torch.isfinite(loss):
+                raise FloatingPointError("Non-finite training loss")
             loss.backward()
-            running_loss += loss.item()
             self.optimizer.step()
-        return running_loss / len(self.train_loader)
-    
-    def eval(self):
-        self.model.eval()
-        running_loss = 0.0
-        
-        # accuracy logging for classification task
-        correct = 0
-        total = 0
-        with torch.no_grad():
-            for data in self.val_loader:
-                data = data.to(self.device)
-                x, edge_index, edge_attrs, batch, y = data.x.float(), data.edge_index, data.edge_attr.float(), data.batch, data.y.float()
-                # scale input and output
-                # forward pass
-                y_hat = self.model(x=x, edge_index=edge_index, edge_weight=edge_attrs, batch=batch)
+            loss_sum += loss.item() * batch.num_graphs
+        return loss_sum / len(self.train_loader.dataset)
 
-                if self.task == 'classification':
-                    # in this case, y contains class indices
-                    loss = F.cross_entropy(y_hat, y.long())
-                    # compute accuracy
-                    _, preds = torch.max(y_hat, 1)
-                    correct = (preds == y).sum().item()
-                    total = y.size(0)
-                    # update correct and total
-                    correct += correct
-                    total += total
-                elif self.task == 'regression':
-                    # in this case, y contains scalar values
-                    loss = F.mse_loss(y_hat.squeeze(1), y, reduction='mean')
-                running_loss += loss.item()
-        accuracy = correct / total if self.task == 'classification' else None
-        return running_loss / len(self.val_loader), accuracy
+    def train(self, epochs):
+        best = float("inf")
+        with SummaryWriter(str(self.path / "logs")) as writer:
+            for epoch in range(1, epochs + 1):
+                train_loss = self.train_epoch()
+                val = evaluate(self.model, self.val_loader, self.device)
+                writer.add_scalar("train/objective", train_loss, epoch)
+                writer.add_scalar("val/loss", val["loss"], epoch)
+                print(
+                    f"epoch {epoch}  train={train_loss:.6g}  val={val['model']['all']}", flush=True
+                )
+                if not np.isfinite(val["loss"]):
+                    raise FloatingPointError("Non-finite validation loss")
+                if val["loss"] < best:
+                    best, best_epoch, best_val = val["loss"], epoch, val
+                    torch.save(
+                        {
+                            "model": self.model.state_dict(),
+                            "model_args": self.model_args,
+                            "patch_args": self.patch_args,
+                            "epoch": epoch,
+                            "seed": self.seed,
+                        },
+                        self.checkpoint,
+                    )
+        self.model, _ = load_checkpoint(self.checkpoint, self.device)
+        result = {
+            "epoch": best_epoch,
+            "seed": self.seed,
+            "validation": best_val,
+            "model_args": self.model_args,
+            "data_args": self.data_args,
+        }
+        if (self.data_dir / "test").is_dir():
+            result["test"] = evaluate(self.model, self.loader("test", 2), self.device)
+            print(json.dumps(result["test"], indent=2))
+        (self.path / "metrics.json").write_text(json.dumps(result, indent=2) + "\n")
+        return result

@@ -1,130 +1,55 @@
+"""Train a rooted curvature predictor on separate graph splits."""
+
 import argparse
+
 import torch
-import sys
+
 from src.trainers.gnn_trainer import GNNTrainer
 
-def main() -> int:
-    parser = argparse.ArgumentParser(
-        description='Train a GNN to predict scalar curvature')
-    parser.add_argument(
-        '--task',
-        default='regression',
-        choices=['regression', 'classification'],
-        help='type of task to perform'
-    )
-    parser.add_argument(
-        '--data_dir',
-        default='data',
-        help='path to data files'
-    )
-    parser.add_argument(
-        '--save_dir',
-        default='outputs',
-        help='path to saved model files'
-    )
-    parser.add_argument(
-        '--exp_name',
-        default='gcn',
-        help='name of experiment'
-    )
-    parser.add_argument(
-        '--architecture',
-        default='gcn',
-        choices=['gcn', 'gat'],
-        help='type of architecture to use'
-    )
-    parser.add_argument(
-        '--hidden_channels',
-        default=100,
-        type=int,
-        help='number of hidden channels in model'
-    )
-    parser.add_argument(
-        '--epochs',
-        default=100,
-        type=int,
-        help='number of times to repeat experiment'
-    )
-    parser.add_argument(
-        '--batch_size',
-        default=32,
-        type=int,
-        help='mini-batch size used to train model'
-    )
-    parser.add_argument(
-        '--subgraph_k',
-        default=5,
-        type=int,
-        help='number of hops to use in constructing subgraphs'
-    )
-    parser.add_argument(
-        '--learning_rate',
-        default=1e-4,
-        type=float,
-        help='learning rate for optimizer'
-    )
-    parser.add_argument(
-        '--scale_features',
-        action='store_true'
-    )
-    parser.add_argument(
-        '--edge_attrs',
-        default='distance',
-        choices=['distance', 'connectivity', 'affinity'],
-    )
-    parser.add_argument(
-        '--degree_features',
-        default=False,
-        type=bool,
-        help='whether to use degree features in GAT model'
-    )
-    parser.add_argument(
-        '--num_layers',
-        default=5,
-        type=int,
-        help='number of layers in model'
-    )
-    parser.add_argument(
-        '--dropout',
-        default=0.1,
-        type=float,
-        help='dropout rate to use in model'
-    )
-    parser.add_argument(
-        '--split',
-        default=0.8,
-        type=float,
-        help='proportion of data to use for training (only used if manifold_split is False)'
-    )
-    parser.add_argument(
-        '--manifold_split',
-        default=True,
-        type=bool,
-        help='whether to split data by manifold'
-    )
-    parser.add_argument(
-        '--seed',
-        default=11202022,
-        type=int,
-        help='random seed to be used in numpy and torch'
-    )
-    parser.add_argument(
-        '--device',
-        default='cuda',
-        type=str,
-        help='cpu or gpu ID to use'
-    )
 
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data_dir", default="data")
+    parser.add_argument("--save_dir", default="outputs")
+    parser.add_argument("--exp_name")
+    parser.add_argument("--architecture", choices=["motif", "gcn", "gat"], default="motif")
+    parser.add_argument("--task", choices=["regression", "classification"], default="regression")
+    parser.add_argument("--families", nargs="+", help="Optional subset of generated surfaces")
+    parser.add_argument("--hidden_channels", type=int, default=32)
+    parser.add_argument("--num_layers", type=int, default=2)
+    parser.add_argument("--epochs", type=int, default=20)
+    parser.add_argument("--batch_size", type=int, default=32)
+    parser.add_argument("--subgraph_k", type=int, default=1, help="Hops for the root encoder")
+    parser.add_argument(
+        "--scales",
+        type=int,
+        nargs="+",
+        default=[8, 16, 32],
+        help="Neighbor ranks for multiscale rooted cliques",
+    )
+    parser.add_argument("--limit", type=int, default=16, help="Maximum four-cliques per scale")
+    parser.add_argument("--roots_per_graph", type=int, default=32)
+    parser.add_argument("--learning_rate", type=float, default=0.002)
+    parser.add_argument("--dropout", type=float, default=0.1)
+    parser.add_argument(
+        "--edge_attrs", choices=["affinity", "connectivity", "distance"], default="affinity"
+    )
+    parser.add_argument("--scale_features", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--degree_features", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--geometric_prior", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--seed", type=int, default=11202022)
+    parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
-    configs = args.__dict__
-    # for repeatability
-    torch.manual_seed(configs.pop('seed'))
+    if args.scales != sorted(set(args.scales)) or min(args.scales) < 3 or max(args.scales) > 64:
+        parser.error("Use increasing unique scales in [3,64]")
+    if min(args.limit, args.epochs, args.hidden_channels, args.num_layers, args.batch_size) < 1:
+        parser.error("limit, epochs, width, depth and batch size must be positive")
+    if args.architecture == "motif" and not args.scale_features:
+        parser.error("The motif model requires scaled features")
+    config = vars(args)
+    epochs = config.pop("epochs")
+    GNNTrainer(**config).train(epochs)
 
-    epochs = configs.pop('epochs')
-    trainer = GNNTrainer(**configs)
-    trainer.train(epochs)
-    return 0
 
-
-if __name__ == '__main__':
-    sys.exit(main())
+if __name__ == "__main__":
+    main()
