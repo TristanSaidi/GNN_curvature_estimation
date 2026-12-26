@@ -1,7 +1,6 @@
 import argparse
 import torch
 import sys
-from src.trainers.gnn_trainer import GNNTrainer
 
 def main() -> int:
     parser = argparse.ArgumentParser(
@@ -24,14 +23,14 @@ def main() -> int:
     )
     parser.add_argument(
         '--exp_name',
-        default='gcn',
+        default=None,
         help='name of experiment'
     )
     parser.add_argument(
         '--architecture',
-        default='gcn',
-        choices=['gcn', 'gat'],
-        help='type of architecture to use'
+        default=None,
+        choices=['homp', 'gcn', 'gat'],
+        help='regression defaults to the pretrained HOMP model'
     )
     parser.add_argument(
         '--hidden_channels',
@@ -41,15 +40,15 @@ def main() -> int:
     )
     parser.add_argument(
         '--epochs',
-        default=100,
+        default=None,
         type=int,
-        help='number of times to repeat experiment'
+        help='fine-tuning epochs for HOMP (default 4), training epochs for GCN/GAT (default 100)'
     )
     parser.add_argument(
         '--batch_size',
-        default=32,
+        default=None,
         type=int,
-        help='mini-batch size used to train model'
+        help='mini-batch size (256 for HOMP, 32 for GCN/GAT)'
     )
     parser.add_argument(
         '--subgraph_k',
@@ -110,19 +109,38 @@ def main() -> int:
     )
     parser.add_argument(
         '--device',
-        default='cuda',
+        default='cuda' if torch.cuda.is_available() else 'cpu',
         type=str,
         help='cpu or gpu ID to use'
     )
 
     args = parser.parse_args()
+    if args.epochs is not None and args.epochs < 0:
+        parser.error('epochs cannot be negative')
+    if args.task == 'classification' and args.architecture in (None, 'gcn'):
+        args.architecture = 'gcn_clf'
+    args.architecture = args.architecture or 'homp'
+    args.exp_name = args.exp_name or args.architecture
+    if args.batch_size is None:
+        args.batch_size = 256 if args.architecture == 'homp' else 32
+    if args.architecture == 'homp':
+        if args.epochs is None:
+            args.epochs = 4
+        if args.task != 'regression' or args.edge_attrs != 'distance':
+            parser.error('HOMP requires regression on edge lengths')
+        from src.trainers.homp import run
+        torch.manual_seed(args.seed)
+        run(args)
+        return 0
+
+    from src.trainers.gnn_trainer import GNNTrainer
     configs = args.__dict__
     # for repeatability
     torch.manual_seed(configs.pop('seed'))
 
     epochs = configs.pop('epochs')
     trainer = GNNTrainer(**configs)
-    trainer.train(epochs)
+    trainer.train(100 if epochs is None else epochs)
     return 0
 
 

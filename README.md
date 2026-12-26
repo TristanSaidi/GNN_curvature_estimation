@@ -1,26 +1,26 @@
 # Scalar Curvature Estimation with Graph Neural Networks
-Exploring scalar curvature estimation from graph data with GNNs. 
 
 ## Setup
 
-Please install libraries in the `requirements.txt` file using the following command:
+For the default experiment, install the following packages (tested with Python 3.12 and CPU PyTorch 2.8).
 
 ```bash
-pip install -r requirements.txt
+python -m pip install torch torch-geometric numpy scipy scikit-learn threadpoolctl matplotlib tqdm
 ```
 
 ## Usage
 
-### Generate Synthetic Data
-Run ```generate_data.py``` to generate graphs sampled from the manifold set. The script samples an N-point point cloud from each manifold and creates a k-nearest neighbors graph given said point cloud. 
 ```bash
-python generate_data.py [--output_dir] [--N] [--k]
+python generate_data.py
+python main.py
 ```
 
-### Train a GNN model
-Run ```main.py``` to train a GNN model to predict scalar curvature from subgraphs sampled from the generated graph data.
+The generator writes 256-nearest-neighbor graphs under `data/train` and `data/val`. Use at least 257 points. Spheres and tori use chord lengths. Poincaré disks use geodesic lengths and scalar curvature `2*K` for Gaussian curvature `K`.
 
-```bash
-python main.py [--exp_name]
-```
+Regression starts from `src/models/homp.pt` (mixed dimensions, seed 47, epoch 16). HOMP uses only neighbor indices and lengths. It pools graph triangles and spectral features from connected neighbor pairs, then combines each root with its eight nearest neighbors. The scalar prediction scales as inverse squared length.
 
+By default `main.py` fine-tunes for four epochs and keeps the lowest validation MSE, including the starting fit. Use `--epochs 0` to evaluate the bundled weights unchanged. The selected weights go to `outputs/homp/nn/best_val.pt`. Each validation graph gets an NPZ file in `outputs/homp/` with coordinates, truth and per-node predictions. Use `--exp_name` to keep runs separate.
+
+After model selection, [Hickok–Blumberg](https://arxiv.org/abs/2308.02615) fits volume growth on graph cliques. [Jones](https://arxiv.org/abs/2411.04100) uses the Euclidean point cloud, so it is omitted for Poincaré graphs. Both estimate dimension. Undefined estimates are recorded as NaN. The reported errors are validation scores.
+
+For the original GCN/GAT experiments and notebook, keep the original environment in `requirements.txt` and select `--features` during generation and `--architecture gcn` or `--architecture gat` during training.
