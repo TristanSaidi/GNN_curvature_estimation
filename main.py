@@ -4,7 +4,7 @@ import sys
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description='Train a GNN to predict scalar curvature')
+        description='Predict scalar curvature on weighted graphs')
     parser.add_argument(
         '--task',
         default='regression',
@@ -29,9 +29,10 @@ def main() -> int:
     parser.add_argument(
         '--architecture',
         default=None,
-        choices=['homp', 'gcn', 'gat'],
-        help='regression defaults to the pretrained HOMP model'
+        choices=['homp2d', 'homp', 'gcn', 'gat'],
+        help='homp2d (default) evaluates the selected surface model. homp uses mixed dimensions.'
     )
+    parser.add_argument('--checkpoint', help='override the homp2d checkpoint')
     parser.add_argument(
         '--hidden_channels',
         default=100,
@@ -42,7 +43,7 @@ def main() -> int:
         '--epochs',
         default=None,
         type=int,
-        help='fine-tuning epochs for HOMP (default 4), training epochs for GCN/GAT (default 100)'
+        help='0 for homp2d, 4 for mixed HOMP, 100 for GCN/GAT'
     )
     parser.add_argument(
         '--batch_size',
@@ -119,8 +120,19 @@ def main() -> int:
         parser.error('epochs cannot be negative')
     if args.task == 'classification' and args.architecture in (None, 'gcn'):
         args.architecture = 'gcn_clf'
-    args.architecture = args.architecture or 'homp'
+    args.architecture = args.architecture or 'homp2d'
     args.exp_name = args.exp_name or args.architecture
+    if args.architecture == 'homp2d':
+        if args.task != 'regression' or args.edge_attrs != 'distance':
+            parser.error('HOMP 2D requires regression on edge lengths')
+        if args.epochs:
+            parser.error('To fit the surface model run python -m src.homp2d.train. '
+                         'For mixed-dimension fine-tuning use --architecture homp.')
+        from src.trainers.homp import run_surface
+        run_surface(args)
+        return 0
+    if args.checkpoint:
+        parser.error('--checkpoint is for homp2d only')
     if args.batch_size is None:
         args.batch_size = 256 if args.architecture == 'homp' else 32
     if args.architecture == 'homp':

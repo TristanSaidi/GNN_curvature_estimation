@@ -8,12 +8,13 @@ from threadpoolctl import threadpool_limits
 from torch import nn
 
 
-def patches(ids, lengths):
+def patches(ids, lengths, roots=None):
     """Rooted stars and greedy cliques using only observed edges in either direction."""
     adj = csr_matrix((lengths.ravel(), ids.ravel(), np.arange(len(ids)+1)*256),
                      shape=(len(ids), len(ids)))
     adj = adj.maximum(adj.T)
-    for nbr, r in zip(ids, lengths):
+    for node in (range(len(ids)) if roots is None else roots):
+        nbr, r = ids[node], lengths[node]
         edges = adj[nbr][:, nbr].toarray()
         keep = np.ones(256, dtype=bool)
         for i in range(256):

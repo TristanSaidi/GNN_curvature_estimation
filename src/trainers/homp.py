@@ -8,7 +8,7 @@ from src.baselines import hickok, jones
 from src.models.homp import HOMP, encode
 
 
-def load(folder):
+def graphs(folder):
     files = sorted(folder.glob('*.pt'))
     if not files:
         raise FileNotFoundError(f'No graphs in {folder}. Run generate_data.py first.')
@@ -23,8 +23,40 @@ def load(folder):
             raise ValueError(f'{path} needs 256 outgoing edges per node. Regenerate with --k 256.')
         order = np.lexsort((r, src)).reshape(-1, 256)
         ids, lengths = dst[order], r[order]
+        yield path.stem, graph.y.float().flatten(), ids, lengths, data
+
+
+def load(folder):
+    for name, truth, ids, lengths, data in graphs(folder):
         x, scale = encode(ids, lengths)
-        yield path.stem, x, scale, graph.y.float().flatten(), ids, lengths, data
+        yield name, x, scale, truth, ids, lengths, data
+
+
+def save_predictions(out, name, truth, pred, ids, lengths, data):
+    with threadpool_limits(limits=1, user_api='blas'):
+        scores = dict(homp=pred, hickok=hickok(ids, lengths))
+        if 'coords' in data and not data.get('geodesic', name.startswith('poincare')):
+            scores['jones'] = jones(data['coords'])
+        else:
+            print(f'{name}: Jones requires a Euclidean embedding')
+    np.savez(out / (name + '.npz'), truth=truth.numpy(), coords=data.get('coords', []), **scores)
+    print(name, 'MSE', {k: float(np.mean((v - truth.numpy())**2)) for k, v in scores.items()}, flush=True)
+
+
+def run_surface(args):
+    from src.homp2d.model import SELECTED, SurfaceHOMP
+
+    torch.set_num_threads(1)
+    out = Path(args.save_dir) / args.exp_name
+    out.mkdir(parents=True, exist_ok=True)
+    net = SurfaceHOMP(args.checkpoint or SELECTED)
+    print(f'Surface HOMP, seed {net.seed}, frozen weights (CPU)', flush=True)
+    errors = []
+    for name, truth, ids, lengths, data in graphs(Path(args.data_dir) / 'val'):
+        pred = net.predict(ids, lengths)
+        errors.append((pred - truth.numpy()) ** 2)
+        save_predictions(out, name, truth, pred, ids, lengths, data)
+    print(f'Pooled validation RMSE {np.sqrt(np.mean(np.concatenate(errors))):.6g}')
 
 
 def run(args):
@@ -65,13 +97,5 @@ def run(args):
             best, selected = mse, preds
             torch.save({'model': net.state_dict(), 'epoch': epoch}, out / 'nn/best_val.pt')
 
-    # Baselines run after model selection. None of their outputs enter encode or forward.
-    with threadpool_limits(limits=1, user_api='blas'):
-        for pred, (name, _, _, truth, ids, lengths, data) in zip(selected, val):
-            scores = dict(homp=pred.numpy(), hickok=hickok(ids, lengths))
-            if 'coords' in data and not data.get('geodesic', name.startswith('poincare')):
-                scores['jones'] = jones(data['coords'])
-            else:
-                print(f'{name}: Jones requires a Euclidean embedding')
-            np.savez(out / (name + '.npz'), truth=truth.numpy(), coords=data.get('coords', []), **scores)
-            print(name, 'MSE', {k: float(np.mean((v - truth.numpy())**2)) for k, v in scores.items()}, flush=True)
+    for pred, (name, _, _, truth, ids, lengths, data) in zip(selected, val):
+        save_predictions(out, name, truth, pred.numpy(), ids, lengths, data)
