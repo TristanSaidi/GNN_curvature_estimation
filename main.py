@@ -29,10 +29,10 @@ def main() -> int:
     parser.add_argument(
         '--architecture',
         default=None,
-        choices=['homp2d', 'homp', 'gcn', 'gat'],
-        help='homp2d (default) evaluates the selected surface model. homp uses mixed dimensions.'
+        choices=['whole', 'edge_gat', 'pair_gat', 'homp_control', 'homp2d', 'homp', 'gcn', 'gat'],
+        help='whole (default) runs graph HOMP. edge_gat, pair_gat and homp_control run the attention comparison. homp2d replays the archived two-stage model.'
     )
-    parser.add_argument('--checkpoint', help='override the homp2d checkpoint')
+    parser.add_argument('--checkpoint', help='override the selected surface network checkpoint')
     parser.add_argument(
         '--hidden_channels',
         default=100,
@@ -43,7 +43,7 @@ def main() -> int:
         '--epochs',
         default=None,
         type=int,
-        help='0 for homp2d, 4 for mixed HOMP, 100 for GCN/GAT'
+        help='0 for surface models, 4 for mixed HOMP, 100 for GCN/GAT'
     )
     parser.add_argument(
         '--batch_size',
@@ -120,19 +120,19 @@ def main() -> int:
         parser.error('epochs cannot be negative')
     if args.task == 'classification' and args.architecture in (None, 'gcn'):
         args.architecture = 'gcn_clf'
-    args.architecture = args.architecture or 'homp2d'
+    args.architecture = args.architecture or 'whole'
     args.exp_name = args.exp_name or args.architecture
-    if args.architecture == 'homp2d':
+    if args.architecture in ('whole', 'homp2d', 'edge_gat', 'pair_gat', 'homp_control'):
         if args.task != 'regression' or args.edge_attrs != 'distance':
             parser.error('HOMP 2D requires regression on edge lengths')
         if args.epochs:
-            parser.error('To fit the surface model run python -m src.homp2d.train. '
-                         'For mixed-dimension fine-tuning use --architecture homp.')
+            module = {'whole': 'train_whole', 'homp2d': 'train'}.get(args.architecture, 'train_attention')
+            parser.error(f'To fit this model run python -m src.homp2d.{module}')
         from src.trainers.homp import run_surface
         run_surface(args)
         return 0
     if args.checkpoint:
-        parser.error('--checkpoint is for homp2d only')
+        parser.error('--checkpoint is for surface models only')
     if args.batch_size is None:
         args.batch_size = 256 if args.architecture == 'homp' else 32
     if args.architecture == 'homp':

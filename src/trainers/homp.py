@@ -44,13 +44,30 @@ def save_predictions(out, name, truth, pred, ids, lengths, data):
 
 
 def run_surface(args):
-    from src.homp2d.model import SELECTED, SurfaceHOMP
+    if args.architecture in ('edge_gat', 'pair_gat', 'homp_control'):
+        from src.homp2d.train_attention import WEIGHTS, load as load_attention
 
-    torch.set_num_threads(1)
+        torch.set_num_threads(4)
+        name = {'edge_gat': 'gat', 'homp_control': 'control'}.get(args.architecture, 'pair_gat')
+        checkpoint = args.checkpoint or WEIGHTS / f'{name}_53.pt'
+        net = load_attention(checkpoint, expected=name)
+        print(f'{name} on the full graph, checkpoint {checkpoint}', flush=True)
+    elif args.architecture == 'whole':
+        from src.homp2d.whole import DEFAULT, WholeHOMP
+
+        torch.set_num_threads(4)
+        checkpoint = args.checkpoint or DEFAULT
+        net = WholeHOMP.load(checkpoint)
+        print(f'Whole-graph HOMP, single forward pass, checkpoint {checkpoint}', flush=True)
+    else:
+        from src.homp2d.model import SELECTED, SurfaceHOMP
+
+        torch.set_num_threads(1)
+        net = SurfaceHOMP(args.checkpoint or SELECTED)
+        print(f'Archived surface HOMP, seed {net.seed}, frozen weights (CPU)', flush=True)
+
     out = Path(args.save_dir) / args.exp_name
     out.mkdir(parents=True, exist_ok=True)
-    net = SurfaceHOMP(args.checkpoint or SELECTED)
-    print(f'Surface HOMP, seed {net.seed}, frozen weights (CPU)', flush=True)
     errors = []
     for name, truth, ids, lengths, data in graphs(Path(args.data_dir) / 'val'):
         pred = net.predict(ids, lengths)
